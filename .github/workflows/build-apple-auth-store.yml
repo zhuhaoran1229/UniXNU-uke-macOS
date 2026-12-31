@@ -179,6 +179,23 @@ jobs:
 
           p_mm = Path('compat/AppleAuthStoreCompat.mm')
           sm = p_mm.read_text(encoding='utf-8')
+          if 'rw_dict_get_key_ci(NSMutableDictionary' not in sm:
+              set_fn_sig = 'static void\nrw_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)'
+              assert set_fn_sig in sm, 'Missing rw_dict_set_key_ci signature'
+              get_fn_def = (
+                  'static id\n'
+                  'rw_dict_get_key_ci(NSMutableDictionary *dict, NSString *key)\n'
+                  '{\n'
+                  '\tif (dict == nil || key == nil) return nil;\n'
+                  '\tid direct = dict[key];\n'
+                  '\tif (direct != nil) return direct;\n'
+                  '\tfor (id ek in dict) {\n'
+                  '\t\tif ([ek isKindOfClass:[NSString class]] && [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame) return dict[ek];\n'
+                  '\t}\n'
+                  '\treturn nil;\n'
+                  '}\n\n'
+              )
+              sm = sm.replace(set_fn_sig, get_fn_def + set_fn_sig, 1)
           if '#include <ifaddrs.h>' not in sm:
               sm = '#include <ifaddrs.h>\n#include <net/if_dl.h>\n' + sm
           anchor = '\tconst char *pn = getprogname();\n\tif (pn != NULL && *pn != \'\\0\') {\n\t\tstrlcpy(g_proc, pn, sizeof(g_proc));\n\t}\n'
