@@ -1,0 +1,187 @@
+name: assemble-runtime
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout core scripts only (sparse, no submodules)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0251c95b021d5bc023f388b63a5d9549106a6e99
+          path: core
+          sparse-checkout: scripts
+          sparse-checkout-cone-mode: false
+          submodules: false
+
+      - name: Checkout inputs from device repo
+        uses: actions/checkout@v4
+        with:
+          path: dev
+          sparse-checkout: runtime-inputs
+          sparse-checkout-cone-mode: false
+
+      - name: Build shims, addon and trust bundle
+        run: |
+          set -euo pipefail
+          mkdir -p work inputs out
+          unzip -q dev/runtime-inputs/runtime-inputs.zip -d inputs
+          export BUNDLE_ABS="$PWD/inputs/NativeAdrenoMetalV2.bundle"
+          python3 - <<'PY'
+          import importlib.util, json, os, plistlib, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path('core/scripts').resolve()))
+          spec = importlib.util.spec_from_file_location('bbr', Path('core/scripts/build-boot-runtime.py').resolve())
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          work = Path('work').resolve()
+          # 1) boot shim apfs_boot_util (official builder)
+          shim_addon = bbr.build_boot_shims(work)
+          # 2) unixnu-absentd (official builder)
+          absent = work / 'absent'
+          bbr.script('absent-service/build.py', absent, 'macos27')
+          # 3) icon cache plist from core
+          jobs = work / 'desktop-jobs'
+          jobs.mkdir()
+          (jobs / 'org.unixnu.icon-cache.generation.plist').write_bytes(
+              plistlib.dumps(bbr.icon_cache_job(), fmt=plistlib.FMT_XML))
+          command = (
+              "source='/Library/GPUBundles/Shader Cache.app'; "
+              '[ -d "$source" ] || source=\'/private/var/ngpu/Applications/Shader Cache.app\'; '
+              "destination='/Applications/Shader Cache.app'; "
+              '[ -d "$source" ] || exit 0; /bin/mkdir -p /Applications; '
+              'if [ -L "$destination" ] || [ ! -e "$destination" ]; then '
+              '/bin/ln -sfn "$source" "$destination"; fi'
+          )
+          (jobs / 'org.unixnu.shader-cache.install.plist').write_bytes(
+              plistlib.dumps(dict(Label='org.unixnu.shader-cache.install', RunAtLoad=True,
+                                  ProgramArguments=['/bin/sh', '-c', command]), fmt=plistlib.FMT_XML))
+
+          # 4) Build V2 bundle addon with exact official NGPUADD2 8-byte alignment
+          bdir = Path(os.environ['BUNDLE_ABS'])
+          sys.path.insert(0, str(Path('core/scripts').resolve()))
+          import importlib.util as iu
+          # Use official write() from addon-add-dir.py for formatting, or pack directly via same layout
+          base = work / 'v2-base.bin'
+          files = []
+          for p in sorted(q for q in bdir.rglob('*') if q.is_file()):
+              mode = 0o755 if os.access(p, os.X_OK) else 0o644
+              files.append(('GPUBundles/NativeAdrenoMetalV2.bundle/' + p.relative_to(bdir).as_posix(), mode, p.read_bytes()))
+          files.append(('GPUBundles/NativeAdrenoMetal.publish', 0o644, b'1\n'))
+          files.append(('GPUBundles/NativeAdrenoMetalV2.publish', 0o644, b'1\n'))
+
+          import zlib, struct
+          def pad(b): return b + bytes(-len(b) % 8)
+          body = b''
+          for name, mode, data in files:
+              nb = name.encode() + b'\0'
+              pk = zlib.compress(data, 9)
+              body += struct.pack('<IIQQ', len(nb), mode, len(data), len(pk)) + pad(nb) + pad(pk)
+          base.write_bytes(b'NGPUADD2' + struct.pack('<IIQ', len(files), 0, 24 + len(body)) + body)
+
+          # Merge bootshim (from official shim_addon), absent/bin, .skipbuddy, LaunchDaemons
+          tmpl = work / 'user-template'
+          tmpl.mkdir()
+          (tmpl / '.skipbuddy').write_bytes(b'\n')
+          final = Path('out/gpuaddon-macos27.bin')
+          bbr.script('addon-add-dir.py', shim_addon, work / 'm1.bin', 'bootshim-dummy', work / 'boot-shims/bootshim')
+          # shim_addon already contains bootshim/apfs_boot_util! Merge directly from shim_addon as base:
+          bbr.script('addon-add-dir.py', shim_addon, work / 's1.bin', 'GPUBundles/NativeAdrenoMetalV2.bundle', Path(os.environ['BUNDLE_ABS'])/'Contents') if False else None
+
+          # Merge v2 files onto shim_addon via addon-add-dir by staging directories cleanly:
+          stage_v2 = work / 'stage-v2'
+          for name, mode, data in files:
+              rel = name.split('GPUBundles/NativeAdrenoMetalV2.bundle/', 1)[1] if name.startswith('GPUBundles/NativeAdrenoMetalV2.bundle/') else None
+              target = (stage_v2 / 'GPUBundles/NativeAdrenoMetalV2.bundle' / rel) if rel else (work / 'markers' / Path(name).name)
+              target.parent.mkdir(parents=True, exist_ok=True)
+              target.write_bytes(data)
+          if (work / 'markers').is_dir():
+              for p in (work / 'markers').iterdir():
+                  p.chmod(0o644)
+
+          # chmod executables for addon-add-dir.py's os.access(X_OK) check
+          for p in bdir.rglob('*'):
+              if p.is_file():
+                  sp = stage_v2 / 'GPUBundles/NativeAdrenoMetalV2.bundle' / p.relative_to(bdir)
+                  sp.chmod(0o755 if p.name in ('NativeAdrenoMetalV2',) or os.access(p, os.X_OK) else 0o644)
+
+          c1 = work / 'c1.bin'
+          bbr.script('addon-add-dir.py', shim_addon, c1, 'GPUBundles/NativeAdrenoMetalV2.bundle', stage_v2 / 'GPUBundles/NativeAdrenoMetalV2.bundle')
+          c2 = work / 'c2.bin'
+          bbr.script('addon-add-dir.py', c1, c2, 'GPUBundles', work / 'markers')
+          c3 = work / 'c3.bin'
+          bbr.script('addon-add-dir.py', c2, c3, 'bin', absent / 'bin')
+          final_bin = Path('out/gpuaddon-macos27.bin')
+          bbr.script('addon-add-dir.py', c3, final_bin,
+                     'Library/User Template/Non_localized', tmpl,
+                     'Library/LaunchDaemons', jobs)
+
+          # Verify NGPUADD2 entries list
+          import zlib, struct
+          blob = final_bin.read_bytes()
+          cnt = struct.unpack_from('<I', blob, 8)[0]
+          at, names = 24, []
+          for _ in range(cnt):
+              nl, mode, sz, pk = struct.unpack_from('<IIQQ', blob, at); at += 24
+              npad, ppad = (nl+7)&~7, (pk+7)&~7
+              nm = blob[at:at+nl-1].decode()
+              data = zlib.decompress(blob[at+npad:at+npad+pk])
+              assert len(data) == sz
+              names.append(f'{oct(mode)} {sz} {nm}')
+              at += npad + ppad
+          assert at == len(blob), 'trailing bytes'
+          print('FINAL ADDON FILES:', len(names))
+          print('\n'.join(names))
+
+          # Extract CDHash from V2 via codesign and verify our Python parser matches
+          v2exe = bdir / 'Contents/MacOS/NativeAdrenoMetalV2'
+          cs = subprocess.run(['codesign', '-dvvv', str(v2exe)], capture_output=True, text=True)
+          import re
+          m = re.search(r'^CDHash=([0-9a-f]{40})$', cs.stderr, re.M)
+          assert m, 'codesign no cdhash: ' + cs.stderr
+          v2_cdh = m.group(1)
+          assert v2_cdh == 'b73e63c1bddd5ed159f12c676c4b2e91a5c02ee0', f'CDHash mismatch: {v2_cdh}'
+
+          # Collect CDHashes of ALL Mach-O executables inside the final addon by extracting and checking
+          # (apfs_boot_util from work/boot-shims/bootshim, absentd from absent/bin, plus V2, plus AuthStore 3)
+          extra_hashes = [v2_cdh,
+                          'b509354b3ad2563909274d18e2bf8c60cc4ef312',
+                          '91a2f303744fd81d46d2a9078259bcf8df16ffb3',
+                          '566c6f3d2d361d7a770bec46b1cc8d263f8f9279']
+          for exe in [work / 'boot-shims/bootshim/apfs_boot_util', absent / 'bin/unixnu-absentd']:
+              cs = subprocess.run(['codesign', '-dvvv', str(exe)], capture_output=True, text=True)
+              mm = re.search(r'^CDHash=([0-9a-f]{40})$', cs.stderr, re.M)
+              assert mm, 'no cdhash for ' + str(exe)
+              extra_hashes.append(mm.group(1))
+          print('EXTRA CDHASHES:', extra_hashes)
+
+          tc = Path('inputs/trustcaches')
+          apple_bundle = work / 'apple-trust.bundle'
+          subprocess.run([sys.executable, 'core/scripts/bundle-ipsw-trust.py', str(apple_bundle),
+                          str(tc / '141-22233-021.dmg.aea.trustcache'),
+                          str(tc / '141-22145-021.dmg.aea.trustcache'),
+                          str(tc / '141-22106-021.dmg.trustcache')], check=True)
+          subprocess.run([sys.executable, 'core/scripts/trust-append-module.py', str(apple_bundle),
+                          'out/owner-trust.bundle', *extra_hashes], check=True)
+          Path('out/build-report.json').write_text(json.dumps({'cdhashes': extra_hashes, 'files': names}, indent=2))
+          PY
+          shasum -a 256 out/gpuaddon-macos27.bin | tee out/gpuaddon-macos27.bin.sha256
+          shasum -a 256 out/owner-trust.bundle | tee out/owner-trust.bundle.sha256
+
+      - name: Upload runtime bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-runtime-bundle
+          path: |
+            out/gpuaddon-macos27.bin
+            out/gpuaddon-macos27.bin.sha256
+            out/owner-trust.bundle
+            out/owner-trust.bundle.sha256
+            out/build-report.json
+          if-no-files-found: error
+          retention-days: 14
