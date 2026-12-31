@@ -68,6 +68,10 @@ jobs:
           set -euo pipefail
           git submodule update --init --depth 1 drivers/DarwinBoot
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
+          for f in drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c package/DarwinBootPkg/Driver/DarwinBoot.c; do
+            sed -i 's/#define BLOCK_SIZE.*/#define BLOCK_SIZE         SIZE_32MB/' "$f"
+            grep -q '#define BLOCK_SIZE         SIZE_32MB' "$f"
+          done
           ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
 
       - name: Check out uefi-uke with submodules
