@@ -59,7 +59,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: TongHuaQWQ/UniXNU
-          ref: macos
+          ref: daafee36c6f16d3d0734cf403170e074755ea6cb
           path: UniXNU
 
       - name: Init DarwinBoot submodule (DarwinBootPkg)
@@ -68,16 +68,12 @@ jobs:
           set -euo pipefail
           git submodule update --init --depth 1 drivers/DarwinBoot
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
-          git -C drivers/DarwinBoot fetch --depth 1 https://github.com/UniXNU/DarwinBoot.git e27fa7b0708023282b7bc9850e2b913efe96b51c
-          git -C drivers/DarwinBoot checkout --detach FETCH_HEAD
-          rm -rf package/DarwinBootPkg
-          cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
-          for f in drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c package/DarwinBootPkg/Driver/DarwinBoot.c; do
-            sed -i 's/#define BLOCK_SIZE.*/#define BLOCK_SIZE         SIZE_32MB/' "$f"
-            grep -q 'SIZE_32MB' "$f"
-          done
-          grep -q 'DarwinDynamicHighWindowSize' drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
-          ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
+          echo "${{ secrets.DB_BACKPORT_B64 }}" | base64 -d | tar -xz -C package/DarwinBootPkg/Driver
+          grep -q 'AllocateSpan' package/DarwinBootPkg/Driver/DarwinBoot.c
+          grep -q 'MemoryWindow.h' package/DarwinBootPkg/Driver/DarwinBoot.c
+          grep -q 'SIZE_32MB' package/DarwinBootPkg/Driver/DarwinBoot.c
+          grep -q '0x400000000ULL' package/DarwinBootPkg/Driver/WindowSize.h
+          ls -la package/DarwinBootPkg/Driver/DarwinBoot.c package/DarwinBootPkg/Driver/MemoryWindow.h
 
       - name: Check out uefi-uke with submodules
         uses: actions/checkout@v4
