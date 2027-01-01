@@ -25,6 +25,7 @@ extern "C" void uke_backlight_lid(bool closed) __attribute__((weak_import));
 extern "C" void uke_sleep_keyboard(unsigned message) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_closed(void) __attribute__((weak_import));
 extern "C" bool uke_keyboard_lid_opened(void) __attribute__((weak_import));
+extern "C" uint32_t uke_keyboard_wake_intid(void) __attribute__((weak_import));
 extern "C" void uke_wifi_ahb_wake(void);
 extern "C" void uke_wifi_sleep_resume(void);
 extern "C" void uke_wifi_wpss_resume(void);
@@ -36,10 +37,11 @@ extern "C" volatile int uke_shutdown_howto __attribute__((weak_import));
 
 namespace {
 bool gStarted, gRegistered, gPsciStarted, gHaltEntered, gShutdownFallbackArmed;
-bool gPowerWake, gLidWake, gSleepActive, gPowerSleepRequested, gPowerCancelWake;
+bool gPowerWake, gLidWake, gKeyboardWake, gSleepActive, gPowerSleepRequested, gPowerCancelWake;
 bool gPsciHasOff, gPsciHasReset, gPsciHasReset2_32, gPsciHasReset2_64;
 unsigned int gShutdownFallbackType;
-uint32_t gWakeIntid;
+uint32_t gWakeIntid, gKeyboardIntid;
+uint32_t gWakeSpis[2];
 constexpr uint32_t kLidPollMs = 200;
 constexpr uint32_t kPsciFeatures = 0x8400000au;
 constexpr uint32_t kPsciSystemOff = 0x84000008u;
@@ -133,9 +135,18 @@ void registerPsciHaltRestart() {
 void prepare() {
     __atomic_store_n(&gPowerWake, false, __ATOMIC_RELAXED);
     __atomic_store_n(&gLidWake, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&gKeyboardWake, false, __ATOMIC_RELAXED);
 }
 
 int shouldWake(uint32_t intid) {
+    // The Hall lid and the MCU IRQ share one TLMM summary SPI; an open edge
+    // wakes exactly like a keypress does.
+    if (gKeyboardIntid && intid == gKeyboardIntid) {
+        if (uke_keyboard_lid_opened && uke_keyboard_lid_opened())
+            __atomic_store_n(&gLidWake, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&gKeyboardWake, true, __ATOMIC_RELEASE);
+        return 1;
+    }
     if (intid != gWakeIntid || !uke_buttons_sleep_check()) return 0;
     __atomic_store_n(&gPowerWake, true, __ATOMIC_RELEASE);
     return 1;
@@ -158,7 +169,7 @@ int checkLid() {
 
 const struct armcpu_sleep_poll kLidPoll = {lidPollInterval, checkLid};
 const struct armcpu_sleep_board kBoard = {
-    prepare, shouldWake, nullptr, &gWakeIntid, 1, uke_gunyah_wdt_sleep_tick, 10
+    prepare, shouldWake, nullptr, gWakeSpis, 2, uke_gunyah_wdt_sleep_tick, 10
 };
 static_assert(sizeof(kBoard) == ARMCPU_SLEEP_BOARD_SIZE);
 static_assert(sizeof(armcpu_sleep_stats) == ARMCPU_SLEEP_STATS_SIZE);
@@ -221,6 +232,8 @@ IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_
                 root->receivePowerNotification(kIOPMClamshellOpened);
                 root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke cover opened");
             }
+        } else if (root && __atomic_exchange_n(&gKeyboardWake, false, __ATOMIC_ACQ_REL)) {
+            root->claimSystemWakeEvent(root, kIOPMWakeEventSource, "Uke keyboard");
         }
         uke_sleep_backlight(message);
         break;
@@ -265,11 +278,14 @@ void install(void *, wait_result_t) {
             if (!interest) interest = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
             if (!priorityInterest) priorityInterest = registerPrioritySleepWakeInterest(capabilityChange, nullptr, nullptr);
             if (interest && priorityInterest) {
+                gWakeSpis[0] = gWakeIntid;
+                gKeyboardIntid = uke_keyboard_wake_intid ? uke_keyboard_wake_intid() : 0;
+                gWakeSpis[1] = gKeyboardIntid;
                 result = armcpu_sleep_register(&kBoard);
                 if (!result) {
                     const int pollResult = armcpu_sleep_register_poll(&kLidPoll);
                     __atomic_store_n(&gRegistered, true, __ATOMIC_RELEASE);
-                    IOLog("UKE SLEEP: wake source ready power_intid=%u lid_poll_rc=%d\n", gWakeIntid, pollResult);
+                    IOLog("UKE SLEEP: wake source ready power_intid=%u keyboard_intid=%u lid_poll_rc=%d\n", gWakeIntid, gKeyboardIntid, pollResult);
                     return;
                 }
             }
