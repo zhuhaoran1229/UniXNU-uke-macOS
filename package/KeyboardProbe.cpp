@@ -121,6 +121,7 @@ struct Keyboard {
     // Interrupt state: written by the handlers, read by the thread.
     volatile int busResult;
     volatile uint32_t mcuIrqs;
+    volatile uint32_t lidIrqs;
     volatile uint32_t capsWanted, micWanted, backlightWanted, outputRequests;
     // Thread state.
     uint32_t outputSeen, powerSeen;
@@ -175,6 +176,13 @@ void tlmmIrq(void *) {
     if (rd32(pin(PinIrq), kIntrStatus) & 1u) {
         wr32(pin(PinIrq), kIntrStatus, 0);
         __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gWake);
+    }
+    // Hall lid shares this TLMM summary: clear its status and let the thread
+    // republish the lid so a cover opened while asleep reports right away.
+    if (rd32(pin(PinLid), kIntrStatus) & 1u) {
+        wr32(pin(PinLid), kIntrStatus, 0);
+        __atomic_fetch_add(&kb->lidIrqs, 1, __ATOMIC_RELEASE);
         thread_wakeup((event_t)&gWake);
     }
 }
@@ -453,6 +461,14 @@ void setupInterrupts() {
     kb->busInterrupt = !busRc;
     kb->gpioInterrupt = !gpioRc;
     if (kb->gpioInterrupt) wr32(pin(PinIrq), kIntrCfg, cfg | kIntrEnable);
+    // Hall lid (GPIO 99): rising edge (magnet releases = cover opened), same
+    // TLMM summary SPI as the MCU IRQ, so the edge itself wakes the system.
+    const uint32_t lidClear = (7u << TB_TLMM_INTR_TARGET_BIT) | kIntrDetection | kIntrPolarity | kIntrWakeEnable | kIntrEnable;
+    const uint32_t lidCfg = (rd32(pin(PinLid), kIntrCfg) & ~lidClear) | (TB_TLMM_INTR_TARGET_APPS << TB_TLMM_INTR_TARGET_BIT) |
+                            (1u << 2) | kIntrPolarity | kIntrRawStatus;
+    wr32(pin(PinLid), kIntrCfg, lidCfg);
+    wr32(pin(PinLid), kIntrStatus, 0);
+    if (kb->gpioInterrupt) wr32(pin(PinLid), kIntrCfg, lidCfg | kIntrEnable);
     native_keyboard_stats[17] = (kb->busInterrupt ? 1 : 0) | (kb->gpioInterrupt ? 2 : 0);
     IOLog("UKE KBD: GENI irq=%d TLMM irq=%d\n", busRc, gpioRc);
 }
@@ -1112,6 +1128,9 @@ extern "C" void uke_sleep_keyboard(unsigned message) {
     __atomic_fetch_add(&gPowerEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWake);
 }
+
+// The GIC SPI of the TLMM summary line the Hall lid and MCU IRQ share.
+extern "C" uint32_t uke_keyboard_wake_intid(void) {return TB_TLMM_INTID;}
 
 extern "C" void uke_keyboard_probe(void) {
     unsigned enabled = 0;
